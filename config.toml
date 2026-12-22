@@ -1,0 +1,12 @@
+# hand-portal settings. Edit, save, rerun. No code changes needed.
+camera_index = 0
+width = 1280
+height = 720
+mirror = true
+smoothing_alpha = 0.45
+feather_px = 9
+glow_strength = 0.85
+min_confidence = 0.5
+pinch_threshold_px = 42.0
+backgrounds_folder = "backgrounds"
+record_folder = "recordings"

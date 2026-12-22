@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hand-portal"
+version = "1.0.0"
+description = "Reveal another background inside a polygon formed by your fingertips, tracked with MediaPipe and composited with OpenCV."
+requires-python = ">=3.11"
+dependencies = ["mediapipe>=0.10", "opencv-python>=4.8", "numpy>=1.26"]
+
+[project.scripts]
+hand-portal = "hand_portal.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
