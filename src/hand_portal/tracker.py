@@ -1,4 +1,4 @@
-"""MediaPipe hand tracking: thumb and index fingertips of both hands."""
+"""MediaPipe hand tracking: full landmarks for both hands."""
 from __future__ import annotations
 
 import time
@@ -10,6 +10,21 @@ THUMB_TIP = 4
 INDEX_TIP = 8
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/"
              "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
+
+
+def enhance_for_detection(frame_bgr: np.ndarray) -> np.ndarray:
+    """Brighten a dark frame for the detector only, never for display.
+
+    Dim rooms are the common reason hands read as zero. When the mean
+    brightness is low, lift contrast and brightness on a copy so
+    MediaPipe gets a fighting chance; bright frames pass through.
+    """
+    import cv2
+
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    if float(gray.mean()) >= 80.0:
+        return frame_bgr
+    return cv2.convertScaleAbs(frame_bgr, alpha=1.45, beta=28)
 
 
 def ensure_model(path: str | Path) -> Path:
@@ -44,37 +59,39 @@ class HandTracker:
             running_mode=vision.RunningMode.VIDEO,
             num_hands=2,
             min_hand_detection_confidence=min_confidence,
-            min_hand_presence_confidence=min_confidence,
-            min_tracking_confidence=min_confidence,
+            # Presence and tracking run a little looser than detection
+            # so a found hand is not dropped on one weak frame.
+            min_hand_presence_confidence=max(0.25, min_confidence - 0.1),
+            min_tracking_confidence=max(0.25, min_confidence - 0.1),
         )
         self._landmarker = vision.HandLandmarker.create_from_options(options)
         self._start = time.monotonic()
         self._last_ts = -1
 
-    def process(self, frame_bgr: np.ndarray):
-        """Return (corners Nx2 float array or None, hands_found int)."""
+    def process_hands(self, frame_bgr: np.ndarray) -> list[np.ndarray]:
+        """All hands as 21x2 pixel landmark arrays, ordered by wrist x
+        so left and right stay stable frame to frame."""
         import cv2
 
         height, width = frame_bgr.shape[:2]
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        rgb = cv2.cvtColor(enhance_for_detection(frame_bgr),
+                           cv2.COLOR_BGR2RGB)
         image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
         ts = int((time.monotonic() - self._start) * 1000)
         ts = max(ts, self._last_ts + 1)
         self._last_ts = ts
         result = self._landmarker.detect_for_video(image, ts)
-        hands = result.hand_landmarks or []
+        hands = sorted(result.hand_landmarks or [], key=lambda h: h[0].x)
+        return [np.array([[lm.x * width, lm.y * height] for lm in hand],
+                         dtype=np.float64) for hand in hands[:2]]
+
+    def process(self, frame_bgr: np.ndarray):
+        """Return (corners Nx2 float array or None, hands_found int)."""
+        hands = self.process_hands(frame_bgr)
         if len(hands) < 2:
             return None, len(hands)
-        # Order hands by wrist x so left/right stay stable frame to frame.
-        hands = sorted(hands, key=lambda h: h[0].x)
-        corners = []
-        for hand in hands[:2]:
-            for idx in (THUMB_TIP, INDEX_TIP):
-                lm = hand[idx]
-                corners.append([lm.x * width, lm.y * height])
-        # left thumb, left index, right thumb, right index -> reorder to
-        # a loop: left thumb, left index, right index, right thumb.
-        corners = [corners[0], corners[1], corners[3], corners[2]]
+        corners = [hands[0][THUMB_TIP], hands[0][INDEX_TIP],
+                   hands[1][INDEX_TIP], hands[1][THUMB_TIP]]
         return np.array(corners, dtype=np.float64), len(hands)
 
     def close(self) -> None:
