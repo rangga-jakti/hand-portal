@@ -1,21 +1,18 @@
 {
-  "segments": [
-    {
-      "kind": "real stock clip",
-      "frames": 198,
-      "portal_frames": 102,
-      "portal_share": 0.515,
-      "process_fps": 12.0,
-      "jitter_raw_px": 7.45,
-      "jitter_smoothed_px": 6.87
-    },
-    {
-      "kind": "synthetic",
-      "frames": 360,
-      "render_fps": 14.0,
-      "jitter_raw_px": 9.21,
-      "jitter_smoothed_px": 4.32
-    }
-  ],
-  "total_seconds": 18.6
+  "mode": "simulated gestures",
+  "frames": 852,
+  "seconds": 28.4,
+  "render_fps": 18.3,
+  "scenes": [
+    "frame",
+    "heart",
+    "triangle",
+    "ok",
+    "peace",
+    "count",
+    "swipe",
+    "wave",
+    "gun",
+    "palm_fist"
+  ]
 }
