@@ -111,6 +111,15 @@ class BackgroundBank:
         self.index = (self.index + 1) % len(self)
         return self.current_name
 
+    def prev(self) -> str:
+        self.index = (self.index - 1) % len(self)
+        return self.current_name
+
+    def select(self, index: int) -> str:
+        """Jump straight to a background; wraps around the bank."""
+        self.index = index % len(self)
+        return self.current_name
+
     def render(self, width: int, height: int, frame: int = 0) -> np.ndarray:
         if self.index < len(self._funcs):
             # Procedural scenes animate slowly; refreshing every third

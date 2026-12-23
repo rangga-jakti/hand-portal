@@ -15,7 +15,7 @@ class Config:
     smoothing_alpha: float = 0.45
     feather_px: int = 9
     glow_strength: float = 0.85
-    min_confidence: float = 0.5
+    min_confidence: float = 0.35
     pinch_threshold_px: float = 42.0
     backgrounds_folder: str = "backgrounds"
     record_folder: str = "recordings"
