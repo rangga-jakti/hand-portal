@@ -1,73 +1,38 @@
-"""Build the showcase demo video.
+"""Build the labelled simulated showcase demo.
 
-Two modes:
-  --clip hands.mp4   real stock clip, fingertips tracked with MediaPipe
-  (no clip)          synthetic labelled render, same compositing pipeline,
-                     used because the build cloud has no webcam
-
-Either way the portal mask, feathering, glow and background cycling are
-the exact production code paths from hand_portal.portal.
+The build cloud has no webcam, so simulated landmark hands drive the
+exact production pipeline: gesture classification, portal state,
+compositing, borders, particles, and ripple. Every frame is labelled
+SIMULATED DEMO. Output is H.264 so it plays in a browser.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import math
+import subprocess
 import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from hand_portal.app import PortalState, handle_gestures, portal_points
 from hand_portal.backgrounds import BackgroundBank
-from hand_portal.geometry import PointSmoother, jitter
-from hand_portal.portal import composite, draw_fingertips
+from hand_portal.geometry import PointSmoother
+from hand_portal.gestures import SwipeDetector, WaveDetector
+from hand_portal.portal import (Particles, composite_polygon,
+                                draw_fingertips, ripple_background)
+from hand_portal.synthetic import make_frame, make_hand, make_heart, \
+    make_triangle
 
 W, H, FPS = 1280, 720, 30
+CONNECTIONS = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7),
+               (7, 8), (5, 9), (9, 10), (10, 11), (11, 12), (9, 13),
+               (13, 14), (14, 15), (15, 16), (13, 17), (17, 18),
+               (18, 19), (19, 20), (0, 17)]
 
 
-def caption(frame: np.ndarray, text: str) -> np.ndarray:
-    out = frame.copy()
-    cv2.rectangle(out, (0, H - 54), (W, H), (12, 12, 18), -1)
-    cv2.putText(out, text, (18, H - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.72,
-                (240, 240, 240), 2, cv2.LINE_AA)
-    return out
-
-
-def draw_hand(frame: np.ndarray, thumb: np.ndarray, index: np.ndarray,
-              side: int) -> None:
-    """Stylised hand: palm ellipse plus finger capsules to the two tips."""
-    skin = (120, 170, 220)  # BGR
-    wrist = (thumb + index) / 2 + np.array([side * 190, 150])
-    palm_c = ((thumb + index) / 2 + wrist) / 2
-    cv2.ellipse(frame, tuple(palm_c.astype(int)), (95, 120),
-                side * 25, 0, 360, skin, -1, cv2.LINE_AA)
-    cv2.line(frame, tuple(wrist.astype(int)),
-             tuple((wrist + [side * 260, 220]).astype(int)), skin, 95,
-             cv2.LINE_AA)
-    for tip, spread in ((thumb, 0), (index, 1)):
-        base = palm_c + np.array([side * (30 - spread * 55), -70])
-        cv2.line(frame, tuple(base.astype(int)), tuple(tip.astype(int)),
-                 skin, 34, cv2.LINE_AA)
-    # two curled fingers for silhouette
-    for k in range(2):
-        base = palm_c + np.array([side * (-20 - k * 42), -75])
-        tip = base + np.array([side * -18, -72 + k * 16])
-        cv2.line(frame, tuple(base.astype(int)), tuple(tip.astype(int)),
-                 skin, 30, cv2.LINE_AA)
-
-
-def synthetic_corners(t: float) -> np.ndarray:
-    """Four fingertips framing a portal that breathes and drifts."""
-    cx = W / 2 + 130 * math.sin(t * 0.55)
-    cy = H / 2 - 30 + 55 * math.sin(t * 0.8 + 1.0)
-    hw = 265 + 85 * math.sin(t * 0.42)
-    hh = 175 + 55 * math.cos(t * 0.5)
-    return np.array([[cx - hw, cy + hh], [cx - hw, cy - hh],
-                     [cx + hw, cy - hh], [cx + hw, cy + hh]], float)
-
-
-def room_frame(t: float) -> np.ndarray:
+def room_frame() -> np.ndarray:
     img = np.zeros((H, W, 3), np.uint8)
     for y in range(H):
         img[y, :] = (70 + y // 14, 62 + y // 16, 58 + y // 18)
@@ -80,195 +45,167 @@ def room_frame(t: float) -> np.ndarray:
     return img
 
 
-def build_synthetic(out_path: Path, seconds: float = 20.0) -> dict:
+def draw_skeleton(frame: np.ndarray, hand: np.ndarray) -> None:
+    skin = (120, 170, 220)
+    for a, b in CONNECTIONS:
+        cv2.line(frame, tuple(hand[a].astype(int)),
+                 tuple(hand[b].astype(int)), skin, 13, cv2.LINE_AA)
+    cv2.ellipse(frame, tuple(hand[9].astype(int)), (52, 66), 0, 0, 360,
+                skin, -1, cv2.LINE_AA)
+    for a, b in CONNECTIONS:
+        cv2.line(frame, tuple(hand[a].astype(int)),
+                 tuple(hand[b].astype(int)), (90, 130, 180), 4, cv2.LINE_AA)
+
+
+def caption(frame: np.ndarray, text: str) -> np.ndarray:
+    out = frame.copy()
+    cv2.rectangle(out, (0, H - 54), (W, H), (12, 12, 18), -1)
+    cv2.putText(out, text, (18, H - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.72,
+                (240, 240, 240), 2, cv2.LINE_AA)
+    return out
+
+
+def scene_hands(name: str, t: float) -> list[np.ndarray]:
+    """Simulated hands for one demo scene at local time t seconds."""
+    if name == "frame":
+        half_w = 230 + 110 * math.sin(t * 1.4)
+        return list(make_frame(half_w=half_w,
+                               half_h=175 + 35 * math.cos(t * 1.1)))
+    if name == "heart":
+        return list(make_heart(scale=1.25 + 0.06 * math.sin(t * 3)))
+    if name == "triangle":
+        return list(make_triangle(scale=1.2))
+    if name == "ok":
+        cx = 640 + 300 * math.sin(t * 0.9)
+        cy = 380 + 90 * math.cos(t * 1.3)
+        return [make_hand(center=(cx, cy),
+                          extended=("middle", "ring", "pinky"),
+                          thumb="pinch", scale=1.15)]
+    if name == "peace":
+        return [make_hand(center=(1080, 430), extended=("index", "middle"),
+                          thumb="in", spread=42)]
+    if name == "count":
+        n = 1 + int(t // 0.75) % 4
+        extended = ("index", "middle", "ring", "pinky")[:n]
+        return [make_hand(center=(1080, 430), extended=extended, thumb="in")]
+    if name == "swipe":
+        x = 260 + (t / 2.4) * 760
+        return [make_hand(center=(x, 400))]
+    if name == "wave":
+        x = 640 + 190 * math.sin(t * 5.2)
+        return [make_hand(center=(x, 400))]
+    if name == "gun":
+        return [make_hand(center=(430, 430), extended=("index",),
+                          thumb="out", scale=1.2)]
+    if name == "palm_fist":
+        if t < 1.4:
+            return [make_hand(center=(640, 400), scale=1.25)]
+        return [make_hand(center=(640, 400), extended=(), thumb="in",
+                          scale=1.25)]
+    return []
+
+
+SCENES = [
+    ("frame", 3.0, "Two-hand frame, hands apart zoom the portal"),
+    ("heart", 2.6, "Heart hands: heart portal"),
+    ("triangle", 2.6, "Triangle hands: triangle portal"),
+    ("ok", 3.0, "OK sign: round portal follows the hand"),
+    ("peace", 4.0, "Peace sign cycles the border: glow, neon, lightning, fire, rainbow"),
+    ("count", 3.0, "Finger count 1 to 4 picks the background"),
+    ("swipe", 2.4, "Swipe the open hand: next background"),
+    ("wave", 2.6, "Wave: ripple inside the portal"),
+    ("gun", 2.4, "Finger gun: particle burst"),
+    ("palm_fist", 2.8, "Open palm fills the frame, fist closes the portal"),
+]
+
+
+def build(out_path: Path, screenshot: Path) -> dict:
     bank = BackgroundBank()
-    smoother = PointSmoother(alpha=0.45)
-    rng = np.random.default_rng(11)
-    writer = cv2.VideoWriter(str(out_path),
-                             cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
-    total = int(seconds * FPS)
-    raw_series, smooth_series = [], []
+    state = PortalState()
+    state.guide = False
+    swipe, wave = SwipeDetector(), WaveDetector()
+    particles = Particles()
+    smoother = PointSmoother(alpha=0.5)
+    room = room_frame()
+    total = int(sum(d for _n, d, _c in SCENES) * FPS)
+    cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
+           "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+           "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
+           "-preset", "medium", "-movflags", "+faststart", str(out_path)]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    frame_no = 0
+    shot = None
     start = time.monotonic()
-    for i in range(total):
-        t = i / FPS
-        if i > 0 and i % (5 * FPS) == 0:
-            bank.next()
-        corners = synthetic_corners(t)
-        noisy = corners + rng.normal(0, 5.0, corners.shape)  # tracker noise
-        smooth = smoother.update(noisy)
-        raw_series.append(noisy)
-        smooth_series.append(smooth)
-        frame = room_frame(t)
-        bg = bank.render(W, H, i)
-        frame = composite(frame, bg, smooth)
-        draw_hand(frame, smooth[0], smooth[1], side=-1)
-        draw_hand(frame, smooth[3], smooth[2], side=1)
-        frame = draw_fingertips(frame, smooth)
-        frame = caption(frame, "SYNTHETIC DEMO - no webcam in the build "
-                        f"cloud - background: {bank.current_name}")
-        writer.write(frame)
-    writer.release()
-    elapsed = time.monotonic() - start
-    return {"mode": "synthetic", "frames": total,
-            "render_fps": round(total / elapsed, 1),
-            "jitter_raw_px": round(jitter(np.array(raw_series)), 2),
-            "jitter_smoothed_px": round(jitter(np.array(smooth_series)), 2)}
-
-
-def build_from_clip(clip: Path, out_path: Path, seconds: float = 20.0) -> dict:
-    from hand_portal.tracker import HandTracker, PinchGesture
-
-    cap = cv2.VideoCapture(str(clip))
-    src_fps = cap.get(cv2.CAP_PROP_FPS) or 25
-    tracker = HandTracker()
-    bank = BackgroundBank()
-    smoother = PointSmoother(alpha=0.45)
-    pinch = PinchGesture()
-    writer = cv2.VideoWriter(str(out_path),
-                             cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
-    frames = portal_frames = 0
-    raw_series, smooth_series = [], []
-    start = time.monotonic()
-    while frames < int(seconds * FPS):
-        ok, frame = cap.read()
-        if not ok:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # loop the stock clip
-            ok, frame = cap.read()
-            if not ok:
-                break
-        frame = cv2.resize(frame, (W, H))
-        corners, hands = tracker.process(frame)
-        if pinch.update(corners):
-            bank.next()
-        if corners is not None:
-            smooth = smoother.update(corners)
-            raw_series.append(corners)
-            smooth_series.append(smooth)
-            bg = bank.render(W, H, frames)
-            frame = composite(frame, bg, smooth)
-            frame = draw_fingertips(frame, smooth)
-            portal_frames += 1
-        else:
-            smoother.reset()
-        frame = caption(frame, "Real stock clip, fingertips tracked with "
-                        f"MediaPipe - background: {bank.current_name}")
-        writer.write(frame)
-        frames += 1
-    cap.release()
-    tracker.close()
-    writer.release()
-    elapsed = time.monotonic() - start
-    stats = {"mode": "stock clip", "clip": str(clip), "frames": frames,
-             "portal_frames": portal_frames,
-             "portal_share": round(portal_frames / max(frames, 1), 3),
-             "process_fps": round(frames / elapsed, 1)}
-    if len(raw_series) > 2:
-        stats["jitter_raw_px"] = round(jitter(np.array(raw_series)), 2)
-        stats["jitter_smoothed_px"] = round(
-            jitter(np.array(smooth_series)), 2)
-    return stats
+    try:
+        for name, seconds, label in SCENES:
+            # Fresh gates per scene so hold-times replay honestly.
+            state.gates.clear()
+            if name in ("peace", "count", "swipe"):
+                state.mode, state.closed = "frame", False
+            if name == "wave":
+                state.mode, state.closed = "full", False
+            if name == "gun":
+                state.mode, state.closed = "frame", False
+            for i in range(int(seconds * FPS)):
+                t = i / FPS
+                hands = scene_hands(name, t)
+                if name == "peace" and i > 0 and i % 24 == 0:
+                    state.gates.clear()  # let peace fire again per border
+                if name == "count" and i > 0 and i % 22 == 0:
+                    state.gates.clear()
+                if name == "gun" and i > 0 and i % 30 == 0:
+                    state.gates.clear()
+                handle_gestures(hands, bank, state, swipe, wave, particles,
+                                frame_no)
+                if name in ("peace", "count", "swipe", "gun"):
+                    # Keep a framed portal behind the one-hand gesture.
+                    frame_hands = list(make_frame(half_w=300, half_h=190))
+                    points, glow = portal_points(frame_hands, state, W, H,
+                                                 smoother)
+                else:
+                    points, glow = portal_points(hands, state, W, H,
+                                                 smoother)
+                frame = room.copy()
+                if points is not None:
+                    bg = bank.render(W, H, frame_no)
+                    if frame_no <= state.ripple_until:
+                        bg = ripple_background(bg, frame_no, strength=11.0)
+                    frame = composite_polygon(
+                        frame, bg, points, border=state.border,
+                        frame_index=frame_no, glow_strength=0.85 * glow)
+                for hand in hands:
+                    draw_skeleton(frame, hand)
+                tips = [hand[k] for hand in hands for k in (4, 8, 12, 16, 20)]
+                if tips:
+                    frame = draw_fingertips(frame, np.array(tips))
+                frame = particles.step(frame)
+                frame = caption(
+                    frame, f"SIMULATED DEMO - {label} - {bank.current_name}")
+                if name == "heart" and shot is None and t > 1.2:
+                    shot = frame.copy()
+                proc.stdin.write(frame.tobytes())
+                frame_no += 1
+    finally:
+        proc.stdin.close()
+        proc.wait()
+    if shot is not None:
+        screenshot.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(screenshot), shot,
+                    [cv2.IMWRITE_JPEG_QUALITY, 88])
+    return {"mode": "simulated gestures", "frames": frame_no,
+            "seconds": round(frame_no / FPS, 1),
+            "render_fps": round(frame_no / (time.monotonic() - start), 1),
+            "scenes": [name for name, _d, _c in SCENES]}
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--clip", default=None)
-    parser.add_argument("--out", default="demo/hand-portal-showcase.mp4")
-    parser.add_argument("--seconds", type=float, default=20.0)
-    args = parser.parse_args()
-    out = Path(args.out)
+    out = Path("demo/hand-portal-showcase-h264.mp4")
     out.parent.mkdir(parents=True, exist_ok=True)
-    if args.clip and args.seconds == 20.0:
-        stats = build_showcase(Path(args.clip), out)
-    elif args.clip:
-        stats = build_from_clip(Path(args.clip), out, args.seconds)
-    else:
-        stats = build_synthetic(out, args.seconds)
+    stats = build(out, Path("docs/screenshot.jpg"))
     Path("demo/demo-stats.json").write_text(json.dumps(stats, indent=2))
     print(json.dumps(stats, indent=2))
-
-
-
-def build_showcase(clip: Path, out_path: Path) -> dict:
-    """Real tracked stock segment first, then labelled synthetic segment.
-
-    The stock clip proves MediaPipe tracking on real hands. Nobody in
-    stock footage frames a wide portal, so the synthetic segment shows
-    the intended two-hand framing through the same compositing code.
-    """
-    from hand_portal.tracker import HandTracker
-
-    bank = BackgroundBank()
-    writer = cv2.VideoWriter(str(out_path),
-                             cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
-    stats: dict = {"segments": []}
-
-    # Segment 1: real stock clip, real tracking (8 seconds).
-    cap = cv2.VideoCapture(str(clip))
-    tracker = HandTracker()
-    smoother = PointSmoother(alpha=0.45)
-    frames = portal_frames = 0
-    raw_series, smooth_series = [], []
-    start = time.monotonic()
-    while frames < 8 * FPS:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frame = cv2.resize(frame, (W, H))
-        corners, _ = tracker.process(frame)
-        if corners is not None:
-            smooth = smoother.update(corners)
-            raw_series.append(corners)
-            smooth_series.append(smooth)
-            frame = composite(frame, bank.render(W, H, frames), smooth)
-            frame = draw_fingertips(frame, smooth)
-            portal_frames += 1
-        else:
-            smoother.reset()
-        frame = caption(frame, "REAL STOCK CLIP - fingertips tracked with "
-                        "MediaPipe - portal: sunset")
-        writer.write(frame)
-        frames += 1
-    cap.release()
-    tracker.close()
-    seg = {"kind": "real stock clip", "frames": frames,
-           "portal_frames": portal_frames,
-           "portal_share": round(portal_frames / max(frames, 1), 3),
-           "process_fps": round(frames / (time.monotonic() - start), 1)}
-    if len(raw_series) > 2:
-        seg["jitter_raw_px"] = round(jitter(np.array(raw_series)), 2)
-        seg["jitter_smoothed_px"] = round(jitter(np.array(smooth_series)), 2)
-    stats["segments"].append(seg)
-
-    # Segment 2: synthetic wide framing, backgrounds cycle (12 seconds).
-    bank.next()
-    smoother = PointSmoother(alpha=0.45)
-    rng = np.random.default_rng(11)
-    total = 12 * FPS
-    raw_series, smooth_series = [], []
-    start = time.monotonic()
-    for i in range(total):
-        t = i / FPS
-        if i > 0 and i % (4 * FPS) == 0:
-            bank.next()
-        noisy = synthetic_corners(t) + rng.normal(0, 5.0, (4, 2))
-        smooth = smoother.update(noisy)
-        raw_series.append(noisy)
-        smooth_series.append(smooth)
-        frame = composite(room_frame(t), bank.render(W, H, i), smooth)
-        draw_hand(frame, smooth[0], smooth[1], side=-1)
-        draw_hand(frame, smooth[3], smooth[2], side=1)
-        frame = draw_fingertips(frame, smooth)
-        frame = caption(frame, "SYNTHETIC SEGMENT - intended framing, "
-                        f"no webcam in build cloud - {bank.current_name}")
-        writer.write(frame)
-    writer.release()
-    stats["segments"].append({
-        "kind": "synthetic", "frames": total,
-        "render_fps": round(total / (time.monotonic() - start), 1),
-        "jitter_raw_px": round(jitter(np.array(raw_series)), 2),
-        "jitter_smoothed_px": round(jitter(np.array(smooth_series)), 2)})
-    stats["total_seconds"] = round((frames + total) / FPS, 1)
-    return stats
 
 
 if __name__ == "__main__":
